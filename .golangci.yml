@@ -1,0 +1,47 @@
+# golangci-lint v2 configuration — shared by both Go modules (agent/ and center/).
+#
+# Discovery: golangci-lint searches the working directory and its parents for
+# this file, so running `cd agent && golangci-lint run ./...` (or the same in
+# center/) picks it up from the repo root. CI runs it per module.
+#
+# Philosophy: keep the full default linter set (errcheck, govet, ineffassign,
+# staticcheck, unused). We do NOT silence real bugs. We only apply the standard,
+# well-recognised exclusions for idiomatic Go (best-effort Close/Flush on
+# read-only handles) and relax a few checks inside *_test.go where fixture
+# teardown legitimately ignores errors.
+version: "2"
+
+run:
+  timeout: 5m
+  # This tree is not a git checkout in local dev; disable VCS stamping so the
+  # linter's build step does not fail looking for .git.
+  build-tags: []
+
+linters:
+  # "standard" = errcheck, govet, ineffassign, staticcheck, unused.
+  default: standard
+  settings:
+    errcheck:
+      # Unchecked type assertions (x.(T)) can panic; treat them as errors too.
+      check-type-assertions: true
+  exclusions:
+    generated: lax
+    presets:
+      # EXC0001-style: unchecked Close/Flush/print/Remove/Setenv return values.
+      - std-error-handling
+      # Well-known false positives across the default linters.
+      - common-false-positives
+    rules:
+      # Tests may ignore errors from best-effort teardown and fixture setup.
+      - path: _test\.go
+        linters:
+          - errcheck
+
+formatters:
+  # gofmt is the canonical formatter; goimports would also reorder import groups
+  # which we leave to developer discretion, so only gofmt is enforced here.
+  enable:
+    - gofmt
+  settings:
+    gofmt:
+      simplify: true

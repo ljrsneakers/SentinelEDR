@@ -1,0 +1,13 @@
+global:
+  scrape_interval: 30s
+  scrape_timeout: 10s
+  evaluation_interval: 30s
+
+scrape_configs:
+  - job_name: sentineledr-operational
+    honor_labels: false
+    scheme: http
+    metrics_path: /metrics
+    static_configs:
+      - targets:
+          - node-exporter:9100

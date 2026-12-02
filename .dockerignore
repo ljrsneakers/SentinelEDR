@@ -1,0 +1,16 @@
+# The installer renderer is the only root-context image. Keep its build context
+# allowlisted so local secrets, backups and credential-bearing old artifacts are
+# never sent to the Docker builder.
+*
+!center/
+!center/**
+!agent/
+!agent/**
+!deploy/
+deploy/*
+!deploy/agent-installer-renderer.Dockerfile
+!deploy/agent-installer/
+!deploy/agent-installer/launcher.sh
+!deploy/agent-installer/install.sh
+!deploy/systemd/
+!deploy/systemd/security-agent.service

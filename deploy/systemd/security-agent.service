@@ -1,0 +1,44 @@
+[Unit]
+Description=SentinelEDR Security Agent
+Documentation=https://sentineledr.local/docs
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=10
+
+[Service]
+Type=notify
+ExecStartPre=/opt/security-agent/bin/security-agent-updater prepare
+ExecStart=/opt/security-agent/bin/security-agent --config /opt/security-agent/configs/agent.yaml
+ExecStartPost=/opt/security-agent/bin/security-agent-updater commit
+WorkingDirectory=/opt/security-agent
+
+# 崩溃自恢复
+Restart=always
+RestartSec=3
+
+# systemd watchdog：Agent 需周期性 sd_notify WATCHDOG=1，否则被重启
+WatchdogSec=30
+NotifyAccess=main
+
+# 资源约束（轻量化目标）
+MemoryMax=128M
+CPUQuota=50%
+TasksMax=256
+
+# 最小权限：以 root 运行但收敛能力（需读全盘、操作防火墙）
+# 如需进一步收敛可改 User= + AmbientCapabilities
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_READ_SEARCH CAP_KILL CAP_SYS_PTRACE
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_READ_SEARCH CAP_KILL
+NoNewPrivileges=false
+ProtectSystem=false
+ProtectHome=false
+PrivateTmp=false
+
+# 日志：交由 agent 自身 lumberjack 轮转；stdout/stderr 进 journald
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=security-agent
+
+[Install]
+WantedBy=multi-user.target

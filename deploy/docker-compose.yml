@@ -1,0 +1,526 @@
+# SentinelEDR Center stack
+# 用法: docker compose up -d
+# 生产请通过 .env 覆盖密码/密钥，勿使用默认值。
+
+x-nginx-logging: &nginx-logging
+  driver: local
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+services:
+  postgres:
+    # 钉到运行库实际版本 16.14：可变标签 16-alpine 已指向 16.15，重建时会顺带升小版本（M4.514b）。
+    image: postgres:16.14-alpine
+    restart: unless-stopped
+    # 关闭检查点在慢盘上可超过 Docker 默认 10 秒（M4.413c 实测约 37 秒），被 SIGKILL
+    # 后下次启动需崩溃恢复；留足期限让 postgres 完成 fast shutdown 检查点（D-50）。
+    stop_grace_period: 120s
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-sentineledr}
+      POSTGRES_USER: ${POSTGRES_USER:-sentinel}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      # schema 与种子改由 migrate 服务(自研内嵌迁移器)接管,不再走 initdb 钩子——
+      # 迁移器用 advisory lock 串行化、有版本表可增量演进,比"一次性 initdb 脚本"更可控。
+      # 旧的 initdb 挂载已移除。旧版 owner-owned 数据卷须先备份并确认数据库独占，
+      # 再仅一拍设置 POSTGRES_ADOPT_EXISTING_OWNER=1 运行 dbroles；禁止删卷冒充升级。
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-sentinel} -d ${POSTGRES_DB:-sentineledr}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks: [core]
+
+  # 一次性服务身份引导：只有这里持有 bootstrap owner 口令。七个 NOLOGIN capability
+  # 固定持有 ACL，每个职责用 A/B LOGIN 槽完成有界轮换；常驻服务绝不继承 owner 凭据。
+  dbroles:
+    image: postgres:16.14-alpine
+    restart: "no"
+    environment:
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGDATABASE: ${POSTGRES_DB:-sentineledr}
+      PGUSER: ${POSTGRES_USER:-sentinel}
+      PGPASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_MIGRATOR_PASSWORD: ${POSTGRES_MIGRATOR_PASSWORD:?POSTGRES_MIGRATOR_PASSWORD is required}
+      POSTGRES_INGEST_PASSWORD: ${POSTGRES_INGEST_PASSWORD:?POSTGRES_INGEST_PASSWORD is required}
+      POSTGRES_API_PASSWORD: ${POSTGRES_API_PASSWORD:?POSTGRES_API_PASSWORD is required}
+      POSTGRES_WORKER_PASSWORD: ${POSTGRES_WORKER_PASSWORD:?POSTGRES_WORKER_PASSWORD is required}
+      POSTGRES_ADMIN_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:?POSTGRES_ADMIN_PASSWORD is required}
+      POSTGRES_REPLAY_PASSWORD: ${POSTGRES_REPLAY_PASSWORD:?POSTGRES_REPLAY_PASSWORD is required}
+      POSTGRES_RETIRE_PASSWORD: ${POSTGRES_RETIRE_PASSWORD:?POSTGRES_RETIRE_PASSWORD is required}
+      POSTGRES_MIGRATOR_ACTIVE_SLOT: ${POSTGRES_MIGRATOR_ACTIVE_SLOT:-a}
+      POSTGRES_INGEST_ACTIVE_SLOT: ${POSTGRES_INGEST_ACTIVE_SLOT:-a}
+      POSTGRES_API_ACTIVE_SLOT: ${POSTGRES_API_ACTIVE_SLOT:-a}
+      POSTGRES_WORKER_ACTIVE_SLOT: ${POSTGRES_WORKER_ACTIVE_SLOT:-a}
+      POSTGRES_ADMIN_ACTIVE_SLOT: ${POSTGRES_ADMIN_ACTIVE_SLOT:-a}
+      POSTGRES_REPLAY_ACTIVE_SLOT: ${POSTGRES_REPLAY_ACTIVE_SLOT:-a}
+      POSTGRES_RETIRE_ACTIVE_SLOT: ${POSTGRES_RETIRE_ACTIVE_SLOT:-a}
+      # previous 只进入 dbroles 并绑定另一槽；应用始终只拿 active。清空 previous
+      # 会退役另一槽，但仍有旧 session_user 时 dbroles 必须失败，不会自动踢连接。
+      POSTGRES_MIGRATOR_PREVIOUS_PASSWORD: ${POSTGRES_MIGRATOR_PREVIOUS_PASSWORD:-}
+      POSTGRES_INGEST_PREVIOUS_PASSWORD: ${POSTGRES_INGEST_PREVIOUS_PASSWORD:-}
+      POSTGRES_API_PREVIOUS_PASSWORD: ${POSTGRES_API_PREVIOUS_PASSWORD:-}
+      POSTGRES_WORKER_PREVIOUS_PASSWORD: ${POSTGRES_WORKER_PREVIOUS_PASSWORD:-}
+      POSTGRES_ADMIN_PREVIOUS_PASSWORD: ${POSTGRES_ADMIN_PREVIOUS_PASSWORD:-}
+      POSTGRES_REPLAY_PREVIOUS_PASSWORD: ${POSTGRES_REPLAY_PREVIOUS_PASSWORD:-}
+      POSTGRES_RETIRE_PREVIOUS_PASSWORD: ${POSTGRES_RETIRE_PREVIOUS_PASSWORD:-}
+      # 仅首次从 M4.113 无后缀 LOGIN 升级，在旧连接归零后显式置 1；普通 up 不会
+      # 关闭仍供旧实例使用的 legacy 登录。
+      POSTGRES_FINALIZE_LEGACY_LOGINS: ${POSTGRES_FINALIZE_LEGACY_LOGINS:-0}
+      # 已有旧版数据卷默认失败关闭；备份并确认数据库由 SentinelEDR 独占后，仅升级
+      # 一拍显式设 1 接管旧 bootstrap-owned 对象，成功后立即恢复 0。
+      POSTGRES_ADOPT_EXISTING_OWNER: ${POSTGRES_ADOPT_EXISTING_OWNER:-0}
+    command: ["/bin/sh", "/usr/local/bin/postgres-roles.sh"]
+    volumes:
+      - ./postgres/roles.sh:/usr/local/bin/postgres-roles.sh:ro
+      - ./postgres/roles_test.sh:/usr/local/bin/postgres-roles-test.sh:ro
+      - ./postgres/roles_rotation_test.sh:/usr/local/bin/postgres-roles-rotation-test.sh:ro
+    depends_on:
+      postgres: { condition: service_healthy }
+    networks: [core]
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    # appendfsync always 下已确认写入均已落盘；停止时仍需最后一次 AOF fsync 及默认
+    # save 规则触发的 RDB 快照，慢盘上留足期限避免 SIGKILL 截断关闭流程（D-50）。
+    stop_grace_period: 60s
+    # 数据集与容器分别设硬限，并为 allocator/client/AOF rewrite 留出显式余量。
+    # 禁止容量压力下驱逐已被 Agent 确认的队列事实；写入不能完成时应返回失败促使 Agent 保留重投。
+    mem_limit: ${REDIS_CONTAINER_MEMORY_BYTES:-1073741824}
+    # 五个互异强凭据在启动脚本中转为 SHA-256 ACL 哈希；明文不进入 argv/ACL 文件。
+    command: ["/bin/sh", "/usr/local/bin/redis-acl-entrypoint.sh"]
+    environment:
+      REDIS_ADMIN_PASSWORD: ${REDIS_ADMIN_PASSWORD:?REDIS_ADMIN_PASSWORD is required}
+      REDIS_INGEST_PASSWORD: ${REDIS_INGEST_PASSWORD:?REDIS_INGEST_PASSWORD is required}
+      REDIS_WORKER_PASSWORD: ${REDIS_WORKER_PASSWORD:?REDIS_WORKER_PASSWORD is required}
+      REDIS_REPLAY_PASSWORD: ${REDIS_REPLAY_PASSWORD:?REDIS_REPLAY_PASSWORD is required}
+      REDIS_RETIRE_PASSWORD: ${REDIS_RETIRE_PASSWORD:?REDIS_RETIRE_PASSWORD is required}
+      # 可选 previous 只用于三阶段轮换窗口；应用始终只拿 active，完成滚动后清空并重启 Redis 退役。
+      REDIS_ADMIN_PREVIOUS_PASSWORD: ${REDIS_ADMIN_PREVIOUS_PASSWORD:-}
+      REDIS_INGEST_PREVIOUS_PASSWORD: ${REDIS_INGEST_PREVIOUS_PASSWORD:-}
+      REDIS_WORKER_PREVIOUS_PASSWORD: ${REDIS_WORKER_PREVIOUS_PASSWORD:-}
+      REDIS_REPLAY_PREVIOUS_PASSWORD: ${REDIS_REPLAY_PREVIOUS_PASSWORD:-}
+      REDIS_RETIRE_PREVIOUS_PASSWORD: ${REDIS_RETIRE_PREVIOUS_PASSWORD:-}
+      REDISCLI_AUTH: ${REDIS_ADMIN_PASSWORD:?REDIS_ADMIN_PASSWORD is required}
+      REDIS_MAXMEMORY_BYTES: ${REDIS_MAXMEMORY_BYTES:-536870912}
+      REDIS_CONTAINER_MEMORY_BYTES: ${REDIS_CONTAINER_MEMORY_BYTES:-1073741824}
+      EVENTS_STREAM: ${EVENTS_STREAM:-events:raw}
+      EVENTS_GROUP: ${EVENTS_GROUP:-analysis}
+    volumes:
+      - redisdata:/data
+      - ./redis/entrypoint.sh:/usr/local/bin/redis-acl-entrypoint.sh:ro
+    healthcheck:
+      test: ["CMD", "redis-cli", "--user", "sentineledr-admin", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks: [core]
+
+  # 一次性 schema 迁移。跑完即退出;api/worker/ingest 均等它成功完成后再启动,
+  # 保证业务进程见到的一定是迁移后的 schema。迁移器自身 advisory lock 串行化,
+  # 即便并发/重启多次也安全幂等。
+  migrate:
+    build: { context: ../center, dockerfile: Dockerfile, target: migrate }
+    restart: "no"
+    environment:
+      DATABASE_URL: postgres://sentineledr-migrate-${POSTGRES_MIGRATOR_ACTIVE_SLOT:-a}:${POSTGRES_MIGRATOR_PASSWORD:?POSTGRES_MIGRATOR_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-sentineledr}?sslmode=disable
+      # 本 Compose 的 PostgreSQL 只在隔离 core 网络内明文通信；跨主机部署必须改用 verify-full。
+      POSTGRES_ALLOW_PLAINTEXT: "1"
+    depends_on:
+      dbroles: { condition: service_completed_successfully }
+    networks: [core]
+
+  # 带外引导/重置首个管理员(种子不含用户,口令不写死进镜像)。默认不随栈启动:
+  #   ADMIN_PASSWORD='……' docker compose run --rm adminctl -username admin -role owner
+  # 全局MFA旧主密钥退役就绪只读检查（不需要ADMIN_PASSWORD，不返回身份/用户/密文）:
+  #   docker compose --profile tools run --rm adminctl -mfa-key-status
+  # 全局Refresh旧主密钥退役就绪只读检查（只返回previous/legacy family聚合数）:
+  #   docker compose --profile tools run --rm adminctl -refresh-key-status
+  adminctl:
+    build: { context: ../center, dockerfile: Dockerfile, target: adminctl }
+    profiles: ["tools"]
+    restart: "no"
+    environment:
+      DATABASE_URL: postgres://sentineledr-admin-${POSTGRES_ADMIN_ACTIVE_SLOT:-a}:${POSTGRES_ADMIN_PASSWORD:?POSTGRES_ADMIN_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-sentineledr}?sslmode=disable
+      POSTGRES_ALLOW_PLAINTEXT: "1"
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+    networks: [core]
+
+  # 逐条带外回放未知 Agent quarantine。必须同时提供当前证书指纹与
+  # -approve-unbound-source；工具使用独立最小 Redis ACL，不扩张常驻 API/Worker 权限。
+  quarantinectl:
+    build: { context: ../center, dockerfile: Dockerfile, target: quarantinectl }
+    profiles: ["tools"]
+    restart: "no"
+    environment:
+      DATABASE_URL: postgres://sentineledr-replay-${POSTGRES_REPLAY_ACTIVE_SLOT:-a}:${POSTGRES_REPLAY_PASSWORD:?POSTGRES_REPLAY_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-sentineledr}?sslmode=disable
+      POSTGRES_ALLOW_PLAINTEXT: "1"
+      REDIS_URL: redis://sentineledr-replay:${REDIS_REPLAY_PASSWORD:?REDIS_REPLAY_PASSWORD is required}@redis:6379/0
+      REDIS_ALLOW_PLAINTEXT: "1"
+      EVENTS_STREAM: ${EVENTS_STREAM:-events:raw}
+      EVENTS_GROUP: ${EVENTS_GROUP:-analysis}
+      EVENTS_HMAC_ACTIVE_KID: ${EVENTS_HMAC_ACTIVE_KID:?EVENTS_HMAC_ACTIVE_KID is required}
+      EVENTS_HMAC_KEYS: ${EVENTS_HMAC_KEYS:?EVENTS_HMAC_KEYS is required}
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      migrate: { condition: service_completed_successfully }
+    networks: [core]
+
+  # 单 Agent 永久退役后的带外 cursor 回收。工具不执行吊销/停流，必须同时显式确认
+  # tombstone 永久保留与该 Agent ingest 已静默；独立 ACL 只能触碰 cursor 命名空间。
+  retirecursorctl:
+    build: { context: ../center, dockerfile: Dockerfile, target: retirecursorctl }
+    profiles: ["tools"]
+    restart: "no"
+    environment:
+      DATABASE_URL: postgres://sentineledr-retire-${POSTGRES_RETIRE_ACTIVE_SLOT:-a}:${POSTGRES_RETIRE_PASSWORD:?POSTGRES_RETIRE_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-sentineledr}?sslmode=disable
+      POSTGRES_ALLOW_PLAINTEXT: "1"
+      REDIS_URL: redis://sentineledr-retire:${REDIS_RETIRE_PASSWORD:?REDIS_RETIRE_PASSWORD is required}@redis:6379/0
+      REDIS_ALLOW_PLAINTEXT: "1"
+      EVENTS_STREAM: ${EVENTS_STREAM:-events:raw}
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      migrate: { condition: service_completed_successfully }
+    networks: [core]
+
+  ingest:
+    build: { context: ../center, dockerfile: Dockerfile, target: ingest }
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgres://sentineledr-ingest-${POSTGRES_INGEST_ACTIVE_SLOT:-a}:${POSTGRES_INGEST_PASSWORD:?POSTGRES_INGEST_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-sentineledr}?sslmode=disable
+      POSTGRES_ALLOW_PLAINTEXT: "1"
+      # 设置 REDIS_URL → 接受的事件发布到 Redis Stream（生产路径）；留空则仅日志（bring-up）。
+      REDIS_URL: redis://sentineledr-ingest:${REDIS_INGEST_PASSWORD:?REDIS_INGEST_PASSWORD is required}@redis:6379/0
+      # 本 Compose 的 Redis 只在隔离 core 网络内明文通信；外部/跨主机部署应改用 rediss://。
+      REDIS_ALLOW_PLAINTEXT: "1"
+      EVENTS_STREAM: ${EVENTS_STREAM:-events:raw}     # 事件流 key（与 worker 一致）
+      # 独立于 Redis/JWT/CA/Webhook 的队列信封 HMAC；生产必须覆盖本地 bring-up 值。
+      EVENTS_HMAC_ACTIVE_KID: ${EVENTS_HMAC_ACTIVE_KID:?EVENTS_HMAC_ACTIVE_KID is required}
+      EVENTS_HMAC_KEYS: ${EVENTS_HMAC_KEYS:?EVENTS_HMAC_KEYS is required}
+      # Agent CA：首次启动缺文件则自举生成到该路径（故 certs 卷需可写）；
+      # 也可预置 ca.crt/ca.key 后改为只读挂载。
+      CA_CERT: /certs/ca.crt
+      CA_KEY: /certs/ca.key
+      # 一次性注册令牌（逗号分隔）。接库启动时仅播种 SHA-256 哈希；Agent enroll
+      # 以 PostgreSQL 原子消费，用后持久失效，ingest 重启不会复活。
+      ENROLL_TOKENS: ${ENROLL_TOKENS:-}
+      # M4.327a 批量安装器的短暂JSON信封；每项独立token并绑定org/hostname/Server。
+      # 只在播种的一拍容器存在，随后安装器以空值重建 ingest。
+      ENROLL_TARGETS_JSON: ${ENROLL_TARGETS_JSON:-}
+      # 服务端证书 SAN：Agent 连接使用的 IP/域名必须在此列出，否则 mTLS 校验失败。
+      INGEST_SERVER_DNS: ${INGEST_SERVER_DNS:-}
+      INGEST_SERVER_IPS: ${INGEST_SERVER_IPS:-}
+      AGENT_CERT_TTL: ${AGENT_CERT_TTL:-2160h}   # 签发的 Agent 证书有效期（默认 90d）
+      AGENT_RELEASE_DIR: /releases
+      AGENT_CONFIG_DIR: /configs
+      # M4.378a 高权限主机响应通道默认关闭；只有 Agent 协调器和本地策略均验收后才可显式开启。
+      HOST_RESPONSE_CHANNEL_ENABLED: ${HOST_RESPONSE_CHANNEL_ENABLED:-0}
+    volumes:
+      - ./certs:/certs          # 需可写以便首次自举 CA；预置 CA 后可加 :ro
+      - ./agent-releases:/releases:ro
+      - ./agent-configs:/configs:ro
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      migrate: { condition: service_completed_successfully }
+    ports:
+      - "8443:8443"    # mTLS REST ingest（Agent 连接：enroll + events:batch）
+    networks: [core]
+
+  api:
+    build: { context: ../center, dockerfile: Dockerfile, target: api }
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgres://sentineledr-api-${POSTGRES_API_ACTIVE_SLOT:-a}:${POSTGRES_API_PASSWORD:?POSTGRES_API_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-sentineledr}?sslmode=disable
+      POSTGRES_ALLOW_PLAINTEXT: "1"
+      # active ≥32 字节则启用登录与鉴权保护；JWT_SECRET 为空时 API 默认拒绝启动（M4.513a），
+      # 开发直通须另设 API_ALLOW_UNAUTHENTICATED_DEV=1（本 compose 不注入该开关）。
+      # 轮换先 old/new prepare，再交换 new/old；从旧 active 全部停止起等待完整 JWT TTL 后清 previous。
+      JWT_SECRET: ${JWT_SECRET:-}
+      JWT_PREVIOUS_SECRET: ${JWT_PREVIOUS_SECRET:-}
+      JWT_TTL_MINUTES: ${JWT_TTL_MINUTES:-15}
+      JWT_ISSUER: ${JWT_ISSUER:-sentineledr-center}
+      # TOTP secret 与恢复码摘要使用独立主密钥；启用 JWT 时缺失/非法即失败关闭。
+      MFA_MASTER_KEY: ${MFA_MASTER_KEY:-}
+      MFA_PREVIOUS_MASTER_KEY: ${MFA_PREVIOUS_MASTER_KEY:-}
+      # 默认关闭；仅在所有API副本已持有新active+旧previous且0044完成activate后开启。
+      MFA_TOTP_REWRAP_ENABLED: ${MFA_TOTP_REWRAP_ENABLED:-0}
+      # Refresh family 使用独立主密钥；浏览器Cookie只接受固定公开Origin。
+      REFRESH_MASTER_KEY: ${REFRESH_MASTER_KEY:-}
+      REFRESH_PREVIOUS_MASTER_KEY: ${REFRESH_PREVIOUS_MASTER_KEY:-}
+      AUTH_PUBLIC_ORIGIN: ${AUTH_PUBLIC_ORIGIN:-http://127.0.0.1:${WEB_PORT:-8081}}
+      AUTH_REFRESH_COOKIE_SECURE: ${AUTH_REFRESH_COOKIE_SECURE:-0}
+      # Web 管理的组织 AI 密钥用独立 AES-256-GCM 主密钥加密；绝不复用 JWT_SECRET。
+      AI_SETTINGS_MASTER_KEY: ${AI_SETTINGS_MASTER_KEY:-}
+      ALERT_CREDENTIALS_MASTER_KEY: ${ALERT_CREDENTIALS_MASTER_KEY:-}
+      # 数据库尚无组织配置时保留环境变量兼容；一旦在控制台保存则数据库配置优先。
+      AI_PROVIDER: ${AI_PROVIDER:-none}
+      AI_MODEL: ${AI_MODEL:-}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      AI_ENDPOINT: ${AI_ENDPOINT:-}
+      AI_API_KEY: ${AI_API_KEY:-}
+      # PDF 仅经私有 Unix socket 交给无网络、无密钥的 renderer sidecar。
+      REPORT_PDF_SOCKET: /run/sentineledr-pdf/renderer.sock
+      # 一次性Agent安装包由无网络、无数据库、无应用密钥的侧车生成。
+      AGENT_INSTALLER_SOCKET: /run/sentineledr-installer/renderer.sock
+      AGENT_INSTALLER_ENDPOINT: ${AGENT_INSTALLER_ENDPOINT:-}
+      # Owner 只能登记固定只读目录中的离线签名制品；API 只持有公钥。
+      AGENT_RELEASE_DIR: /releases
+      AGENT_RELEASE_PUBLIC_KEY: /release-key/release-signing.pub
+      AGENT_CONFIG_DIR: /configs
+      AGENT_CONFIG_PUBLIC_KEY: /config-key/config-signing.pub
+    volumes:
+      - pdfsocket:/run/sentineledr-pdf:ro
+      - installersocket:/run/sentineledr-installer:ro
+      - ./agent-releases:/releases:ro
+      - ./release-keys/release-signing.pub:/release-key/release-signing.pub:ro
+      - ./agent-configs:/configs:ro
+      - ./config-keys/config-signing.pub:/config-key/config-signing.pub:ro
+    depends_on:
+      postgres: { condition: service_healthy }
+      migrate: { condition: service_completed_successfully }
+      pdf-renderer: { condition: service_healthy }
+      installer-renderer: { condition: service_healthy }
+    networks:
+      # 额外暴露别名 center → 让 web 控制台镜像内 nginx 的 `proxy_pass http://center:8080`
+      # 无需改配置即可在本编排网络内解析到 api 服务（web 镜像对外仍是自洽的）。
+      core:
+        aliases: [center]
+
+  pdf-renderer:
+    build: { context: ../center, dockerfile: Dockerfile, target: pdf-renderer }
+    restart: unless-stopped
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 256
+    mem_limit: ${REPORT_PDF_CONTAINER_MEMORY_BYTES:-536870912}
+    environment:
+      REPORT_PDF_SOCKET: /run/sentineledr-pdf/renderer.sock
+      REPORT_PDF_CHROMIUM: /usr/bin/chromium-browser
+    healthcheck:
+      test: ["CMD-SHELL", "test -S /run/sentineledr-pdf/renderer.sock"]
+      interval: 5s
+      timeout: 2s
+      retries: 12
+    volumes:
+      - pdfsocket:/run/sentineledr-pdf
+    tmpfs:
+      - /tmp:size=268435456,mode=1700,uid=10001,gid=10001
+
+  installer-renderer:
+    build:
+      context: ..
+      dockerfile: deploy/agent-installer-renderer.Dockerfile
+    restart: unless-stopped
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 64
+    mem_limit: 268435456
+    environment:
+      AGENT_INSTALLER_SOCKET: /run/sentineledr-installer/renderer.sock
+      AGENT_INSTALLER_ASSETS: /opt/sentineledr-installer
+    volumes:
+      - installersocket:/run/sentineledr-installer
+      - ./certs/ca.crt:/opt/sentineledr-installer/ca.crt:ro
+      - ./release-keys/release-signing.pub:/opt/sentineledr-installer/release-signing.pub:ro
+      - ./config-keys/config-signing.pub:/opt/sentineledr-installer/config-signing.pub:ro
+    tmpfs:
+      - /tmp:size=134217728,mode=1700,uid=10001,gid=10001
+    healthcheck:
+      test: ["CMD-SHELL", "test -S /run/sentineledr-installer/renderer.sock"]
+      interval: 5s
+      timeout: 2s
+      retries: 12
+
+  worker:
+    build: { context: ../center, dockerfile: Dockerfile, target: worker }
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgres://sentineledr-worker-${POSTGRES_WORKER_ACTIVE_SLOT:-a}:${POSTGRES_WORKER_PASSWORD:?POSTGRES_WORKER_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-sentineledr}?sslmode=disable
+      POSTGRES_ALLOW_PLAINTEXT: "1"
+      # 消费 Redis Stream events:raw（消费组 analysis）；留空则消费者禁用、worker 空转。
+      REDIS_URL: redis://sentineledr-worker:${REDIS_WORKER_PASSWORD:?REDIS_WORKER_PASSWORD is required}@redis:6379/0
+      # 本 Compose 的 Redis 只在隔离 core 网络内明文通信；外部/跨主机部署应改用 rediss://。
+      REDIS_ALLOW_PLAINTEXT: "1"
+      EVENTS_STREAM: ${EVENTS_STREAM:-events:raw}     # 事件流 key（与 ingest 一致）
+      EVENTS_GROUP: ${EVENTS_GROUP:-analysis}         # 消费组名（多 worker 水平扩展）
+      EVENTS_CONCURRENCY: ${EVENTS_CONCURRENCY:-4}    # 单 worker 消费池并发（AI 研判 I/O 密集，调高提吞吐）
+      EVENTS_RETENTION: ${EVENTS_RETENTION:-24h}      # 仅裁剪所有现存组已确认且早于该窗口的历史
+      EVENTS_TRIM_INTERVAL: ${EVENTS_TRIM_INTERVAL:-1m}
+      EVENTS_TRIM_BATCH: ${EVENTS_TRIM_BATCH:-4096}   # 单拍近似 MINID 最大驱逐工作
+      EVENTS_CONSUMER_CLEANUP_IDLE: ${EVENTS_CONSUMER_CLEANUP_IDLE:-24h}  # 仅删当前组零 PEL 陈旧 consumer
+      EVENTS_CONSUMER_CLEANUP_INTERVAL: ${EVENTS_CONSUMER_CLEANUP_INTERVAL:-10m}
+      EVENTS_CONSUMER_CLEANUP_BATCH: ${EVENTS_CONSUMER_CLEANUP_BATCH:-64}
+      EVENTS_HMAC_ACTIVE_KID: ${EVENTS_HMAC_ACTIVE_KID:?EVENTS_HMAC_ACTIVE_KID is required}
+      EVENTS_HMAC_KEYS: ${EVENTS_HMAC_KEYS:?EVENTS_HMAC_KEYS is required}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+      # 签名 Webhook：URL 与 HMAC 密钥只驻留 Worker 环境；密钥至少 32 字节。
+      ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
+      ALERT_WEBHOOK_HMAC_SECRET: ${ALERT_WEBHOOK_HMAC_SECRET:-}
+      # 默认强制 HTTPS；仅受控内网端点可显式放开 HTTP，生产公网勿开启。
+      ALERT_WEBHOOK_ALLOW_HTTP: ${ALERT_WEBHOOK_ALLOW_HTTP:-0}
+      # Email 回退通道：完整五项同时配置才启用；SMTP 服务器必须支持 STARTTLS。
+      ALERT_SMTP_SERVER: ${ALERT_SMTP_SERVER:-}
+      ALERT_SMTP_USERNAME: ${ALERT_SMTP_USERNAME:-}
+      ALERT_SMTP_PASSWORD: ${ALERT_SMTP_PASSWORD:-}
+      ALERT_EMAIL_FROM: ${ALERT_EMAIL_FROM:-}
+      ALERT_EMAIL_TO: ${ALERT_EMAIL_TO:-}
+      # AI 升级门控（DeepSeek「便宜→更精细」策略）：放宽类型/下调分数阈值即扫描更细。
+      AI_SCAN_TYPES: ${AI_SCAN_TYPES:-webshell,fim,weblog}  # 送 AI 研判的事件类型
+      AI_MIN_SCORE: ${AI_MIN_SCORE:-1}            # 升级 AI 的最低事件分（低→更多候选）
+      AI_ALERT_MIN_RISK: ${AI_ALERT_MIN_RISK:-high}  # 触发告警的最低研判风险 info|low|medium|high|critical
+      # AI 扫描分析（默认关闭）。推荐 deepseek（便宜→可更精细扫描）；云端高质量: anthropic；离线/私有化: local。
+      AI_PROVIDER: ${AI_PROVIDER:-none}           # deepseek | anthropic | local | none
+      AI_SETTINGS_MASTER_KEY: ${AI_SETTINGS_MASTER_KEY:-} # 与 API 相同；仅用于解密组织配置
+      ALERT_CREDENTIALS_MASTER_KEY: ${ALERT_CREDENTIALS_MASTER_KEY:-} # 与 API 相同；仅用于解密租户告警凭据
+      # 仅Worker持有；保护人工重试所需的短期告警正文，API绝不接收该密钥。
+      ALERT_OUTBOX_MASTER_KEY: ${ALERT_OUTBOX_MASTER_KEY:-}
+      # 轮换重叠期的第二把钥；prepare/activate 后仅用于按持久key identity读取旧载荷。
+      ALERT_OUTBOX_PREVIOUS_MASTER_KEY: ${ALERT_OUTBOX_PREVIOUS_MASTER_KEY:-}
+      AI_MODEL: ${AI_MODEL:-}                      # 留空用 provider 默认（deepseek=deepseek-chat / anthropic=claude-opus-5）
+      AI_MAX_TOKENS: ${AI_MAX_TOKENS:-1024}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}      # AI_PROVIDER=deepseek 时使用（或复用 AI_API_KEY）
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}    # AI_PROVIDER=anthropic 时使用
+      AI_ENDPOINT: ${AI_ENDPOINT:-}                # local 的 OpenAI 兼容地址；亦可覆盖 deepseek 端点（默认 https://api.deepseek.com）
+      AI_API_KEY: ${AI_API_KEY:-}                  # local 可选 bearer；deepseek 亦可用它传 key
+      AI_SELFTEST: ${AI_SELFTEST:-0}               # 1 = 启动时做一次连通性自检
+      # 本地 OSV JSON 情报目录：Worker 只读加载并离线匹配，不向外部服务发送主机清单。
+      VULN_FEED_DIR: /var/lib/sentineledr/vuln-feed
+      VULN_FEED_REFRESH_INTERVAL: ${VULN_FEED_REFRESH_INTERVAL:-6h}
+      # 租户 event-v1 增量规则缓存；到期自动重载，无需重启 Worker。
+      SECURITY_RULE_CACHE_TTL: ${SECURITY_RULE_CACHE_TTL:-30s}
+    volumes:
+      - type: bind
+        source: ${VULN_FEED_HOST_DIR:-./vuln-feed}
+        target: /var/lib/sentineledr/vuln-feed
+        read_only: true
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      migrate: { condition: service_completed_successfully }
+    networks: [core]
+
+  # 管理控制台前端（Vue3+TS，见 M4.1a）。多阶段镜像自带构建→nginx 静态托管，
+  # 无需宿主机预先 npm build；镜像内 nginx 负责 SPA 回退并把 /api 反代到 center(=api):8080。
+  # 默认只发布到宿主 loopback 的 ${WEB_PORT:-8081}，`docker compose up -d --build`
+  # 后本机可用；远程访问应启用下方 TLS profile 或走 SSH tunnel。只有明确接受
+  # 登录口令/JWT 明文传输风险时，才可显式设 WEB_HTTP_BIND_HOST=0.0.0.0。
+  web:
+    build: { context: ../web, dockerfile: Dockerfile }
+    restart: unless-stopped
+    logging: *nginx-logging
+    depends_on: [api]
+    ports:
+      - target: 80
+        published: "${WEB_PORT:-8081}"
+        host_ip: "${WEB_HTTP_BIND_HOST:-127.0.0.1}"
+        protocol: tcp
+    networks: [core]
+
+  # 生产 TLS 边缘（可选）。需先在 ./edge-certs 放置 server.crt/server.key；
+  # Agent 身份 CA 独占 ./certs，两个私钥域不得共享目录或容器视图。
+  # 故置于 tls profile，默认不随栈启动，避免缺证书时崩溃回环:
+  #   docker compose --profile tls up -d
+  # 职责仅为 443 TLS 终止 + 反代到内网 web:80（web 自身完成 SPA 与 /api 路由）。
+  nginx:
+    image: nginx:1.27-alpine
+    profiles: ["tls"]
+    restart: unless-stopped
+    logging: *nginx-logging
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ../web/access-log.conf:/etc/nginx/sentineledr-access-log.conf:ro
+    secrets:
+      - sentineledr_edge_tls_cert
+      - sentineledr_edge_tls_key
+    ports:
+      - "443:443"
+    depends_on: [web]
+    networks: [core]
+
+  # 可选、默认关闭的本地运维指标入口：
+  #   docker compose --profile monitoring up -d prometheus node-exporter
+  # node_exporter只启用textfile collector，不把Docker Linux VM/容器指标冒充Windows宿主机事实。
+  # Prometheus仅发布到宿主loopback，且不启用HTTP lifecycle/reload接口；规则装载仍须走
+  # M4.349a-M4.352a离线验真、备份、明确人工批准和部署后验证门禁。
+  node-exporter:
+    image: prom/node-exporter:v1.12.1
+    profiles: ["monitoring"]
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    command:
+      - --collector.disable-defaults
+      - --collector.textfile
+      - --collector.textfile.directory=/var/lib/node_exporter/textfile_collector
+    volumes:
+      - type: bind
+        source: ./monitoring/textfile
+        target: /var/lib/node_exporter/textfile_collector
+        read_only: true
+    networks: [monitoring]
+
+  prometheus:
+    image: prom/prometheus:v3.5.5
+    profiles: ["monitoring"]
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=${PROMETHEUS_RETENTION_TIME:-15d}
+      - --web.listen-address=0.0.0.0:9090
+    volumes:
+      - type: bind
+        source: ./monitoring/prometheus.yml
+        target: /etc/prometheus/prometheus.yml
+        read_only: true
+      - prometheusdata:/prometheus
+    tmpfs:
+      - /tmp:size=16777216,mode=1700
+    ports:
+      - target: 9090
+        published: "${PROMETHEUS_PORT:-9090}"
+        host_ip: "${PROMETHEUS_BIND_HOST:-127.0.0.1}"
+        protocol: tcp
+    depends_on: [node-exporter]
+    networks: [monitoring]
+
+volumes:
+  pgdata:
+  redisdata:
+  pdfsocket:
+  installersocket:
+  prometheusdata:
+
+networks:
+  core:
+    driver: bridge
+  monitoring:
+    driver: bridge
+    internal: true
+
+# Compose standalone 的 file secret 仍由宿主文件提供，不是加密 secret
+# manager；这里的价值是只向 edge 暴露两个精确文件，而非 Agent CA 目录。
+secrets:
+  sentineledr_edge_tls_cert:
+    file: ./edge-certs/server.crt
+  sentineledr_edge_tls_key:
+    file: ./edge-certs/server.key

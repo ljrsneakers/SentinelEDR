@@ -1,0 +1,285 @@
+name: CI
+
+# Gate every push and PR: both Go modules (agent = go1.22, center = go1.25) are
+# built, vetted, race-tested, linted (golangci-lint v2) and vuln-scanned; the web
+# SPA is type-checked, unit-tested and built; all container images are built to
+# prove the Dockerfiles stay green. Nothing is pushed anywhere — this is a
+# verification pipeline only.
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+# Least privilege: the pipeline only reads the repo.
+permissions:
+  contents: read
+
+# Superseded runs on the same ref are cancelled to save minutes.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The modules are subdirectories of the git root, so Go's VCS stamping fails
+  # ("error obtaining VCS status"); disable it uniformly.
+  GOFLAGS: -buildvcs=false
+
+jobs:
+  # ---- Go: build + vet + race-test each module on its own toolchain ----
+  go:
+    name: go (${{ matrix.module }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        module: [agent, center]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: ${{ matrix.module }}/go.mod
+          cache-dependency-path: ${{ matrix.module }}/go.sum
+
+      - name: Download modules
+        working-directory: ${{ matrix.module }}
+        run: go mod download
+
+      - name: Build
+        working-directory: ${{ matrix.module }}
+        env:
+          CGO_ENABLED: "0"
+        run: go build ./...
+
+      - name: Vet
+        working-directory: ${{ matrix.module }}
+        run: go vet ./...
+
+      - name: Test (race + coverage)
+        working-directory: ${{ matrix.module }}
+        env:
+          CGO_ENABLED: "1" # -race requires cgo; ubuntu runners ship gcc
+        run: go test -race -count=1 -covermode=atomic ./...
+
+  # ---- golangci-lint v2 (shared .golangci.yml at repo root) ----
+  lint:
+    name: golangci-lint (${{ matrix.module }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        module: [agent, center]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: ${{ matrix.module }}/go.mod
+          cache-dependency-path: ${{ matrix.module }}/go.sum
+
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@v8
+        with:
+          version: v2.12.2
+          working-directory: ${{ matrix.module }}
+          # The config lives at the repo root and is found via parent-dir search.
+
+  # ---- govulncheck: known-CVE scan of each module's dependency graph ----
+  # The tool is built with a recent Go (govulncheck@latest requires go>=1.25),
+  # while it still reads each module's own go.mod when analysing — so a module
+  # pinned to go1.22/1.25 is scanned correctly without needing that toolchain to
+  # compile the tool.
+  govulncheck:
+    name: govulncheck (${{ matrix.module }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        module: [agent, center]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Scan
+        uses: golang/govulncheck-action@v1
+        with:
+          go-version-input: stable
+          work-dir: ${{ matrix.module }}
+          go-package: ./...
+
+  # ---- Web SPA: type-check + unit test + production build ----
+  web:
+    name: web
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install (clean, from lockfile)
+        run: npm ci
+
+      - name: Type-check
+        run: npm run typecheck
+
+      - name: Unit tests
+        run: npm run test
+
+      - name: Build
+        run: npm run build
+
+  # ---- Nginx 1.27: two-hop request and proxy resource boundaries ----
+  nginx-boundary:
+    name: nginx boundary
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify production config and isolated double proxy
+        run: bash deploy/nginx/nginx_test.sh
+
+  # ---- Docker: build every image to keep the Dockerfiles honest (no push) ----
+  docker:
+    name: docker (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: center-ingest
+            context: ./center
+            target: ingest
+          - name: center-api
+            context: ./center
+            target: api
+          - name: center-worker
+            context: ./center
+            target: worker
+          - name: center-migrate
+            context: ./center
+            target: migrate
+          - name: center-adminctl
+            context: ./center
+            target: adminctl
+          - name: center-quarantinectl
+            context: ./center
+            target: quarantinectl
+          - name: center-retirecursorctl
+            context: ./center
+            target: retirecursorctl
+          - name: center-pdf-renderer
+            context: ./center
+            target: pdf-renderer
+            dockerfile: ./center/Dockerfile
+          - name: agent-installer-renderer
+            context: .
+            target: runtime
+            dockerfile: ./deploy/agent-installer-renderer.Dockerfile
+          - name: web
+            context: ./web
+            target: runtime
+            dockerfile: ./web/Dockerfile
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile || format('{0}/Dockerfile', matrix.context) }}
+          target: ${{ matrix.target }}
+          push: false
+          load: false
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,scope=${{ matrix.name }},mode=max
+
+  # ---- PostgreSQL 16: real role bootstrap, migrations and exact ACL matrix ----
+  postgres-acl:
+    name: postgres service ACL
+    runs-on: ubuntu-latest
+    env:
+      COMPOSE_PROJECT_NAME: sedr-ci-postgres-acl
+      POSTGRES_PASSWORD: CI_Postgres_Owner_20260816_xxxxxxxxx
+      POSTGRES_MIGRATOR_PASSWORD: CI_Postgres_Migrator_20260816_xxxxx
+      POSTGRES_INGEST_PASSWORD: CI_Postgres_Ingest_20260816_xxxxxxx
+      POSTGRES_API_PASSWORD: CI_Postgres_Api_20260816_xxxxxxxxxx
+      POSTGRES_WORKER_PASSWORD: CI_Postgres_Worker_20260816_xxxxxxx
+      POSTGRES_ADMIN_PASSWORD: CI_Postgres_Admin_20260816_xxxxxxxx
+      POSTGRES_REPLAY_PASSWORD: CI_Postgres_Replay_20260816_xxxxxxx
+      POSTGRES_RETIRE_PASSWORD: CI_Postgres_Retire_20260816_xxxxxxx
+      REDIS_ADMIN_PASSWORD: CI_Redis_Admin_20260816_xxxxxxxxxxxxx
+      REDIS_INGEST_PASSWORD: CI_Redis_Ingest_20260816_xxxxxxxxxxxx
+      REDIS_WORKER_PASSWORD: CI_Redis_Worker_20260816_xxxxxxxxxxxx
+      REDIS_REPLAY_PASSWORD: CI_Redis_Replay_20260816_xxxxxxxxxxxx
+      REDIS_RETIRE_PASSWORD: CI_Redis_Retire_20260816_xxxxxxxxxxxx
+      EVENTS_HMAC_ACTIVE_KID: ci-v1
+      EVENTS_HMAC_KEYS: ci-v1:Q0lfRVZFTlRTX0hNQUNfS0VZXzIwMjYwODE2XzEyMzQ1Ng==
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Bootstrap roles and migrate empty database
+        working-directory: deploy
+        run: docker compose up --build --exit-code-from migrate migrate
+
+      - name: Verify exact positive and negative ACL matrix
+        working-directory: deploy
+        run: |
+          docker compose up -d postgres
+          docker compose run --rm --no-deps --entrypoint /bin/sh dbroles /usr/local/bin/postgres-roles-test.sh
+
+      - name: Reassert role timeouts and serialize migrators
+        working-directory: deploy
+        run: |
+          docker compose exec -T postgres psql --no-psqlrc -U sentinel -d sentineledr \
+            -c "ALTER ROLE \"sentineledr-worker-a\" IN DATABASE sentineledr SET statement_timeout TO 0" >/dev/null
+          docker compose run --rm --no-deps dbroles
+          docker compose run --rm --no-deps --entrypoint /bin/sh dbroles /usr/local/bin/postgres-roles-test.sh
+
+          docker compose exec -T -e PGAPPNAME=ci-migration-lock-holder postgres \
+            psql --no-psqlrc -U sentinel -d sentineledr \
+            -c "SELECT pg_advisory_lock(1592651026); SELECT pg_sleep(2)" >/dev/null &
+          holder_pid=$!
+          for _ in $(seq 1 40); do
+            active=$(docker compose exec -T postgres psql --no-psqlrc -U sentinel -d sentineledr \
+              --tuples-only --no-align --quiet \
+              -c "SELECT count(*) FROM pg_stat_activity WHERE application_name='ci-migration-lock-holder' AND wait_event='PgSleep'")
+            [ "$active" = 1 ] && break
+            sleep 0.05
+          done
+          [ "${active:-0}" = 1 ]
+          docker compose run --rm --no-deps migrate
+          wait "$holder_pid"
+          locks=$(docker compose exec -T postgres psql --no-psqlrc -U sentinel -d sentineledr \
+            --tuples-only --no-align --quiet -c "SELECT count(*) FROM pg_locks WHERE locktype='advisory'")
+          [ "$locks" = 0 ]
+
+      - name: Reject duplicate service credential before role mutation
+        working-directory: deploy
+        run: |
+          if docker compose run --rm --no-deps --entrypoint /bin/sh dbroles \
+            -c 'POSTGRES_API_PASSWORD="$POSTGRES_WORKER_PASSWORD" /usr/local/bin/postgres-roles.sh'; then
+            exit 1
+          fi
+
+      - name: Verify PostgreSQL A B credential rotation and legacy finalize gates
+        working-directory: deploy
+        run: docker compose run --rm --no-deps --entrypoint /bin/sh dbroles /usr/local/bin/postgres-roles-rotation-test.sh
+
+      - name: Cleanup isolated database
+        if: always()
+        working-directory: deploy
+        run: docker compose down -v --remove-orphans

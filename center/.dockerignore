@@ -1,0 +1,19 @@
+# Keep the build context to Go source only. Everything the multi-target build
+# needs is *.go + go.mod/go.sum + embedded sql/ (via //go:embed); the rest is
+# local dev noise that only slows context transfer or risks leaking artifacts.
+.git
+.gitignore
+.vscode
+.idea
+.DS_Store
+*.log
+# Local build output (never produced inside the image build).
+bin/
+out/
+dist/
+# Test/coverage artifacts (the image runs `go build`, not `go test`).
+*.out
+coverage*
+# Secrets / local config must never enter an image layer.
+.env
+.env.*

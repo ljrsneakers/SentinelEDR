@@ -1,0 +1,235 @@
+# SentinelEDR Agent 配置（支持热更新：保存后自动重载并校验）
+agent:
+  data_dir: /opt/security-agent/data
+  log:
+    dir: /opt/security-agent/logs
+    level: info          # debug | info | warn | error
+    max_size_mb: 50
+    max_backups: 7
+    max_age_days: 30
+    console: false       # 同时输出到 stdout（调试用）
+
+center:
+  endpoint: "https://center.example.com:8443"
+  enroll_token: ""       # 首次注册用一次性 token；注册后清空
+  tls:
+    ca: /opt/security-agent/certs/ca.crt
+    cert: /opt/security-agent/certs/client.crt
+    key: /opt/security-agent/certs/client.key
+  # 以下为可选调优项（留空即用括号内默认值，endpoint 为空时整段忽略）：
+  # buffer_path: /opt/security-agent/data/buffer.db  # 离线缓冲（bbolt）；断网期间事件落盘不丢
+  # buffer_max_entries: 200000        # 缓冲上限，超限丢最旧（默认 200000）
+  # batch_size: 256                   # 每批上送事件数（默认 256）
+  # flush_interval_seconds: 2         # 缓冲刷送间隔（默认 2s）
+  heartbeat_interval_seconds: 30      # 心跳上报间隔（默认 30s）；空闲主机据此在面板显示在线
+
+collectors:
+  # 软件包清单：Debian/Ubuntu 直接只读 dpkg 状态库；Rocky/Alma/RHEL/CentOS 仅以
+  # 固定参数调用 root-owned /usr/bin/rpm 做查询，root Agent 会把子进程降权为 nobody，
+  # 并受 30 秒/64MiB 上限保护。仅把源码包名+版本送往自管 Center，不外发给任何
+  # 漏洞情报服务；Center 使用本地 OSV 数据目录离线匹配。清单不变时不重复上送。
+  pkginventory:
+    enabled: true
+    scan_interval_seconds: 21600     # 六小时一次；未变化的快照会抑制
+    max_packages: 10000              # 负载硬上限；截断时显式标为不完整，Center 不误关闭漏洞
+
+  ssh:
+    enabled: true
+    auth_log: /var/log/auth.log      # Debian/Ubuntu；CentOS 用 /var/log/secure
+    window_seconds: 300              # 5 分钟滑窗
+    max_failures: 10                 # 窗口内失败 >= 10 次判爆破
+    whitelist:                       # 永不封禁（支持 IP 或 CIDR）
+      - 127.0.0.1
+      - "::1"
+      # - 203.0.113.0/24             # 公司出口
+
+  fim:
+    enabled: true
+    paths:
+      - /www/wwwroot
+    extensions:                        # 命中后按高危评分（新增/篡改即重点告警）
+      - .php
+      - .php5
+      - .phtml
+      - .phar
+      - .htaccess
+    scan_interval_seconds: 30          # 周期重扫 + rehash 间隔
+    baseline_path: /opt/security-agent/data/fim-baseline.db  # 基线持久化（重启保留）；留空=仅内存
+    max_file_size_mb: 16               # 超过此大小的文件跳过哈希（仅记元数据）
+    realtime_enabled: false            # 确认门控：Linux inotify 只负责唤醒；周期完整扫描仍是事实权威
+    realtime_max_watches: 16384        # 目录 watch 硬预算；超过则保留周期 FIM 并固定诊断
+
+  weblog:
+    enabled: false                     # access.log 路径因安装而异，需显式开启并列出
+    access_logs:                       # nginx/apache combined 格式
+      - /www/wwwlogs/example.com.log
+    site_by_log:                       # 可选：日志路径 -> 当前服务器的唯一域名或 Center 站点 UUID
+      /www/wwwlogs/example.com.log: example.com
+
+  # 主机持久化/后门基线：只读巡检攻击者常用的驻留点（UID0 后门账户、空密码账户、
+  # /etc/ld.so.preload 加载器 hook、cron/systemd 下载即执行或反弹 shell、rc.local/
+  # profile.d 启动项后门），每发现一处新机制发一条 integrity 事件。纯文件读取、退化安全。
+  persist:
+    enabled: true
+    scan_interval_seconds: 300         # 5 分钟巡检一次（默认 300）
+
+  # 可疑进程元数据录像（确认门控，默认关闭）。仅在 process 规则命中时随原事件附加
+  # 一帧 exec 元数据；不读取/上传 argv、环境变量、PTY 按键/输出、进程内存或文件正文。
+  # 它复用既有离线缓冲+mTLS事件管道，Center 按源 Event ID 幂等生成可回放录像。
+  process:
+    enabled: true
+    scan_interval_seconds: 15
+    recording_enabled: false
+
+  # WordPress 专项检测：在 web 根下发现 WordPress 站点，只读巡检木马常驻点——
+  # wp-content/uploads 里的 PHP 木马、核心目录(wp-admin/wp-includes)被注入的加载器、
+  # mu-plugins/drop-in 隐形后门、主题 functions.php 注入、隐藏管理员创建代码、
+  # wp-config.php 备份泄露(凭据外泄)/被注入/调试日志。在 FIM 通用内容扫描之上叠加
+  # WordPress 结构语义，站点布局变化缓慢，故巡检间隔较粗（默认 600s）。
+  # 只读、有界读取、缺失即跳过，读取 wp-config 时绝不回显任何数据库凭据/密钥。
+  wordpress:
+    enabled: true
+    # roots 留空即复用 FIM 的默认 web 根 /www/wwwroot
+    roots:
+      - /www/wwwroot
+    scan_interval_seconds: 600         # 重扫间隔（默认 600）
+    max_sites: 64                      # 单次巡检最多检查的站点数（默认 64）
+    checksum_enabled: true             # 使用本地逐版本 SHA-256 清单核验核心文件；缺清单时安全跳过
+    checksum_manifest_dir: /opt/security-agent/core-manifests
+
+  # EyouCMS(易优CMS，基于 ThinkPHP5) 专项检测：在 web 根下发现 EyouCMS 站点，只读巡检
+  # 木马常驻点——uploads/ 与 public 静态目录里的 PHP 木马、已知洁净的 core/ 框架被注入、
+  # data/runtime 缓存目录被植入可执行 PHP(缓存/日志投毒)、weapp/application/plugins 插件
+  # 后门、application 自动加载钩子(common.php/tags.php/function.php)注入、模板 .htm 内嵌
+  # PHP 注入、application/database.php 凭据文件被注入/其备份泄露、data 下 SQL 备份外泄、
+  # app_debug 生产开启。在 FIM 通用内容扫描之上叠加 EyouCMS/ThinkPHP 结构语义，站点布局
+  # 变化缓慢，故巡检间隔较粗（默认 600s）。只读、有界读取、缺失即跳过，读取 database.php
+  # 及 SQL 备份时绝不回显任何数据库凭据/密码/口令哈希（证据仅由标记名合成）。
+  eyoucms:
+    enabled: true
+    # roots 留空即复用 FIM 的默认 web 根 /www/wwwroot
+    roots:
+      - /www/wwwroot
+    scan_interval_seconds: 600         # 重扫间隔（默认 600）
+    max_sites: 64                      # 单次巡检最多检查的站点数（默认 64）
+    checksum_enabled: true             # 仅核验 release-owned core/，不读取 application/database.php
+    checksum_manifest_dir: /opt/security-agent/core-manifests
+
+  # CMS 数据库管理员/WordPress active_plugins 只读审计（确认门控，默认关闭）。
+  # 凭据绝不写入本 YAML：每个 JSON 描述文件必须是 root:root 0600，父目录链
+  # root-owned 且不可被 group/other 写；Agent 逐段 O_NOFOLLOW 打开。v1 只允许本机
+  # MySQL/MariaDB Unix socket，并建议为每个站点创建仅能 SELECT 必需表/列的专用账号。
+  # JSON 格式与最小 GRANT 见 docs/07-cms-db-audit.md。
+  cms_db_audit:
+    enabled: false
+    scan_interval_seconds: 900
+    max_targets: 64
+    credential_files: []
+      # - /etc/security-agent/cms-db/example-wordpress.json
+
+  # 蜜罐诱饵文件（tripwire）：在专用蜜罐目录里放"诱饵"文件——看似诱人的
+  # .env 数据库凭据、wp-config 备份、SQL 导出——正常业务从不引用它们，故任何
+  # 访问按定义即可疑。每次巡检只 stat(2) 诱饵（绝不读取内容，既不把假凭据读进内存，
+  # 也避免采集器自己读诱饵反而推进 atime 造成误报），与基线比对后每命中一次发一条
+  # honeypot 事件：诱饵被篡改(write，用不可伪造的 ctime 兜底原地改)、被删除(delete)、
+  # 蜜罐目录里冒出非诱饵新文件(new，攻击者投放)，以及——仅当 watch_reads 开启——
+  # 诱饵仅被读取(read，靠 atime 前进；因 relatime/备份/杀软也会推进 atime 而默认关闭)。
+  # 唯一的写路径是可选的 deploy：把内置诱饵模板幂等布放进 dirs（O_EXCL 永不覆盖、
+  # 绝不碰 dirs 以外）。deploy 默认 false（严格只读）；运维也可手工往蜜罐目录放诱饵。
+  # 部署注意：蜜罐目录应排除在备份/杀软扫描外，否则 read 信号会有噪音。
+  honeypot:
+    enabled: true
+    dirs:                              # 蜜罐目录；留空即用 agent 自有目录 /opt/security-agent/honeypot
+      - /opt/security-agent/honeypot
+    scan_interval_seconds: 60          # 重扫间隔（默认 60）
+    baseline_path: /opt/security-agent/data/honeypot-baseline.json  # 基线持久化（重启保留）；留空=仅内存
+    deploy: false                      # 唯一写路径：为 true 时把内置诱饵幂等布放进 dirs（永不覆盖、绝不越界）
+    watch_reads: false                 # 开启 atime 只读命中检测（默认关，避免 relatime/备份/杀软噪音）
+    max_decoys: 256                    # 单次巡检最多跟踪的诱饵数（默认 256）
+
+  # siteguard 多站点隔离基线核查（M3.7a）：宝塔/nginx/apache 单机多租户站点之间的
+  # 安全边界是文件系统隔离。采集器解析每站点的 vhost 配置（外加 web 根下的子目录兜底）
+  # 枚举站点，只读核查隔离态势并发 type=vuln 事件：共享 docroot（隔离塌陷）、docroot
+  # 嵌套（一个站点根在另一个站点根内）、docroot 世界可写（任何人可投放 webshell）、
+  # docroot 属主为 root、多站点共用同一系统用户（无逐站隔离）、一个站点内的软链指向
+  # 另一个站点（跨租户穿越）。全程只读、只 stat/有界读，绝不写/执行；非 Linux/无站点退化为空。
+  # 站点/属主布局缓慢变动，故默认 15 分钟粗粒度巡检。
+  siteguard:
+    enabled: true
+    nginx_vhost_dirs:                  # 每站点 nginx .conf 目录；留空即用宝塔默认
+      - /www/server/panel/vhost/nginx
+    apache_vhost_dirs:                 # 每站点 apache .conf 目录；留空即用宝塔默认
+      - /www/server/panel/vhost/apache
+    roots:                             # web 根（兜底：其下每个子目录视为一个站点 docroot）
+      - /www/wwwroot
+    scan_interval_seconds: 900         # 重扫间隔（默认 900）
+    max_sites: 128                     # 单次巡检最多跟踪的站点数（默认/硬上限 128，与 Center 清册一致）
+
+  # 说明：process（进程行为）、network（外联/挖矿/反弹）、vulnscan（安全基线弱配置）
+  # 与 pkginventory（软件包清单）默认即启用，如需微调可显式加入对应块。
+
+# 跨信号关联检测器（在采集器输出的统一事件流之上运行，不直接读主机）。
+# correlate（M1.4 登录后高危命令关联）：SSH 登录成功后 window_seconds 内，同一用户
+# UID 名下出现高危进程（score >= min_score，覆盖反弹 shell/挖矿/webRCE/伪装内核线程/
+# 下载即执行/临时目录执行/无文件执行）即判定"会话已失陷"，合成一条 correlation 链事件
+# （TraceKey=登录源 IP，便于攻击链视图把登录与命令串起来）。用户名→UID 经 /etc/passwd
+# 解析（只读、按 mtime 缓存）；解析不到即不追踪该登录（宁可漏报不误报）。关联事件只由
+# 标记名合成（ip/用户名/uid/pid/attack_type/rule/认证方式），绝不回显进程命令行/证据，
+# 故命令行里夹带的任何口令都不会经关联事件外泄。召回受进程采集器限制：未命中任何规则的
+# 裸下载（如 wget payload）在此不可见——这是有意为之的已知边界。
+# block 默认 false：登录源刚通过认证，自动封禁其 IP 有误伤正常管理员的风险，故仅在
+# block=true 且链为 critical 时才 recommend=block_ip（封禁前仍走 whitelist 与 IP 校验）。
+detect:
+  correlate:
+    enabled: true
+    window_seconds: 300              # 登录后多久内的高危命令仍算同一失陷会话（默认 300）
+    min_score: 65                    # 进程事件达到此分值才算"高危"（默认 65，含全部现有进程规则）
+    block: false                     # 仅 critical 链且置 true 时，才对登录源 IP recommend=block_ip
+
+# 本地响应执行器：iptables/nftables 封禁、白名单、TTL 自动解封、Before/After 审计。
+# 两条触发路径共用本段配置与同一 whitelist：
+#   1) 本地检测事件带 recommend=block_ip（断网也自保）；
+#   2) 中心 M2.6 命令通道搭心跳下发的 block_ip/unblock_ip 指令（中心 responder 决策，
+#      需在 center worker 侧 AUTOBLOCK_ENABLED=1 开启）。
+# 无论指令来自本地还是中心，whitelist 内的 IP/CIDR 永不被封，封禁前均再校验 IP。
+response:
+  # Safety gate: blocking changes the host firewall and is therefore opt-in.
+  # Set true only after the operations whitelist has been reviewed.
+  auto_block: false
+  block_method: iptables             # iptables | nftables
+  block_ttl_seconds: 86400           # 本地触发的自动解封时间；0 = 永久封禁（中心下发的按指令自带 TTL）
+  max_active_blocks: 16384           # 活动封禁硬容量；防止高基数来源耗尽内存和防火墙规则空间（最大 65536）
+  whitelist:                         # 永不封禁的来源（IP 或 CIDR）——对本地与中心指令同时生效
+    - 127.0.0.1
+    - "::1"
+    # - 203.0.113.0/24               # 运维出口 IP，强烈建议加入
+
+# 经双步骤人工批准的主机文件隔离。此段是纯本机权限配置，不接受 Center 托管配置覆盖。
+# 启用前须预建 root 私有隔离目录及 root:root 0600、恰好32字节的主密钥文件。
+# 允许的文件对象根严格复用 collectors.fim.paths；进程终止只接受下方纯本机精确 cgroup v2 策略。
+# 所有主机响应与密文清理开关均默认关闭，Center 或 Web 不能远程打开。
+host_response:
+  file_quarantine_enabled: false
+  file_restore_enabled: false          # 独立本机开关；不由隔离开关或Center隐式开启
+  quarantine_retention_enabled: false  # 删除隔离密文的独立本机开关；默认永远保留
+  quarantine_retention_days: 30        # 从成功恢复时间计算；只接受30–3660天
+  retention_scan_interval_seconds: 21600 # 仅启用后生效；每1–24小时一拍
+  retention_batch_size: 64             # 每拍最多128条恢复账本记录
+  retention_evidence_hold_ids: []      # 本机启动时冻结的隔离UUID；修改后必须重启Agent
+  allowed_roots: []                   # 启用时逐项填写；必须是 collectors.fim.paths 的子集
+  # allowed_roots:
+  #   - /www/wwwroot
+  vault_dir: /opt/security-agent/quarantine
+  master_key_file: /opt/security-agent/certs/quarantine-master.key
+  previous_master_key_file: ""          # 本机双钥窗口；默认空，启用前须完成停止Agent的全库v3准入
+  max_file_size_mb: 16
+  # 生产进程终止仅允许精确命中本机列出的 cgroup v2 路径；不接受父前缀或通配符。
+  process_termination_enabled: false
+  allowed_process_cgroups: []         # 例：/system.slice/php-fpm.service；禁止关键系统/Agent cgroup
+  protected_process_cgroups: []       # 追加保护本机关键业务服务；不得与允许列表重叠
+  process_state_dir: /opt/security-agent/data/host-response-process
+  process_proc_root: /proc
+  process_cgroup_root: /sys/fs/cgroup
+  process_grace_seconds: 5            # SIGTERM等待1–30秒
+  allow_root_process_termination: false
+  allow_process_kill_escalation: false # 仍须请求本身经人工批准 escalate=true

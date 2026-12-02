@@ -1,0 +1,53 @@
+# Binaries
+bin/
+*.exe
+*.out
+security-agent
+security-center
+
+# Go
+vendor/
+*.test
+coverage.out
+
+# Node / frontend
+node_modules/
+frontend/dist/
+
+# Data / runtime
+data/
+*.db
+*.bbolt
+quarantine/
+logs/
+*.log
+deploy/artifacts/
+deploy/artifacts-*/
+deploy/agent-releases/
+deploy/agent-configs/*.yaml
+deploy/agent-configs/*.json
+deploy/backups/*.dump
+deploy/backups/*.json
+deploy/monitoring/textfile/*.prom
+deploy/monitoring/textfile/*.prom.lock
+
+# Certs / secrets
+certs/
+deploy/edge-certs/*
+!deploy/edge-certs/README.md
+*.pem
+*.key
+.env
+.env.*
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
+
+# Local test logs and runtime artifacts
+/杀毒.txt
+/tmp/
+/output/
+/backups/
+deploy/backups/

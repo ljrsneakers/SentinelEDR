@@ -1,0 +1,57 @@
+# Automated dependency + security updates. Pairs with the govulncheck CI job:
+# govulncheck flags a known-CVE dependency, Dependabot opens the bump PR, and CI
+# (build/vet/race-test/lint/govulncheck) gates the merge. Minor+patch bumps are
+# grouped into one PR per ecosystem to cut review noise; majors stay separate.
+version: 2
+updates:
+  # ---- Go module: agent (go 1.22) ----
+  - package-ecosystem: "gomod"
+    directory: "/agent"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "deps(agent)"
+    groups:
+      agent-minor-patch:
+        update-types: ["minor", "patch"]
+
+  # ---- Go module: center (go 1.25) ----
+  - package-ecosystem: "gomod"
+    directory: "/center"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "deps(center)"
+    groups:
+      center-minor-patch:
+        update-types: ["minor", "patch"]
+
+  # ---- Web SPA (npm, lockfile-pinned) ----
+  - package-ecosystem: "npm"
+    directory: "/web"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "deps(web)"
+    groups:
+      web-minor-patch:
+        update-types: ["minor", "patch"]
+
+  # ---- GitHub Actions used by the CI workflow ----
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "ci"
+    groups:
+      actions-all:
+        patterns: ["*"]

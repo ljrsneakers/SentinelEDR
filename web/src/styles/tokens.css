@@ -1,0 +1,105 @@
+/*
+ * SentinelEDR console — design tokens.
+ *
+ * A hand-rolled dark "security console" palette exposed as CSS custom
+ * properties so components never hard-code colors. Kept deliberately small: one
+ * dark theme, semantic severity ramp, spacing/radius/typography scales. No CSS
+ * framework — the whole design system is these variables plus base.css.
+ */
+
+:root {
+  color-scheme: dark;
+
+  /* ---- surfaces (darkest → lightest, back to front) ---- */
+  --c-bg: #0a0e14; /* app background */
+  --c-surface: #111722; /* cards / panels */
+  --c-surface-2: #161d29; /* raised: table headers, inputs */
+  --c-surface-3: #1d2635; /* hover / active rows */
+  --c-overlay: rgba(5, 8, 12, 0.72); /* modal scrim */
+
+  /* ---- borders & dividers ---- */
+  --c-border: #232c3b;
+  --c-border-strong: #33405a;
+
+  /* ---- text ---- */
+  --c-text: #e6edf6; /* primary */
+  --c-text-muted: #94a3b8; /* secondary */
+  --c-text-faint: #5b6b82; /* tertiary / placeholders */
+  --c-text-inverse: #0a0e14;
+
+  /* ---- brand / accent ---- */
+  --c-accent: #38bdf8; /* cyan — primary actions, links */
+  --c-accent-strong: #0ea5e9;
+  --c-accent-soft: rgba(56, 189, 248, 0.12);
+  --c-focus: #7dd3fc;
+
+  /* ---- severity ramp (shared with SeverityBadge & charts) ---- */
+  --c-critical: #ef4444;
+  --c-high: #f97316;
+  --c-medium: #eab308;
+  --c-low: #3b82f6;
+  --c-info: #64748b;
+
+  /* soft (background) variants for badges/rows */
+  --c-critical-soft: rgba(239, 68, 68, 0.14);
+  --c-high-soft: rgba(249, 115, 22, 0.14);
+  --c-medium-soft: rgba(234, 179, 8, 0.14);
+  --c-low-soft: rgba(59, 130, 246, 0.14);
+  --c-info-soft: rgba(100, 116, 139, 0.14);
+
+  /* ---- status semantics ---- */
+  --c-online: #22c55e;
+  --c-online-soft: rgba(34, 197, 94, 0.14);
+  --c-offline: #6b7280;
+  --c-offline-soft: rgba(107, 114, 128, 0.14);
+  --c-warn: #f59e0b;
+  --c-danger: #ef4444;
+  --c-success: #22c55e;
+
+  /* ---- spacing scale (4px base) ---- */
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 24px;
+  --sp-6: 32px;
+  --sp-7: 48px;
+  --sp-8: 64px;
+
+  /* ---- radius ---- */
+  --r-sm: 4px;
+  --r-md: 8px;
+  --r-lg: 12px;
+  --r-full: 999px;
+
+  /* ---- typography ---- */
+  --font-sans:
+    'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei',
+    'Hiragino Sans GB', sans-serif;
+  --font-mono: 'JetBrains Mono', 'SFMono-Regular', 'Consolas', 'Liberation Mono', monospace;
+
+  --fs-xs: 11px;
+  --fs-sm: 12px;
+  --fs-md: 13px;
+  --fs-lg: 15px;
+  --fs-xl: 18px;
+  --fs-2xl: 22px;
+  --fs-3xl: 28px;
+
+  --lh-tight: 1.25;
+  --lh-normal: 1.5;
+
+  /* ---- elevation ---- */
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3);
+  --shadow-md: 0 4px 12px rgba(0, 0, 0, 0.35);
+  --shadow-lg: 0 12px 32px rgba(0, 0, 0, 0.45);
+
+  /* ---- layout metrics ---- */
+  --sidebar-w: 236px;
+  --topbar-h: 56px;
+  --content-max: 1440px;
+
+  /* ---- motion ---- */
+  --t-fast: 120ms ease;
+  --t-med: 200ms ease;
+}
